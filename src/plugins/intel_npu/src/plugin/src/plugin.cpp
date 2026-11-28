@@ -263,7 +263,7 @@ void Plugin::update_global_properties(const ov::AnyMap& properties) const {
     }
 }
 
-std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model,
+std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& originalModel,
                                                           const ov::AnyMap& properties) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "Plugin::compile_model");
     update_global_properties(properties);
@@ -276,18 +276,18 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     ov::AnyMap localProperties = properties;
     if (localProperties.count(useNpuwKey)) {
         if (localProperties.at(useNpuwKey).as<bool>() == true) {
-            return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), localProperties);
+            return ov::npuw::ICompiledModel::create(originalModel->clone(), shared_from_this(), localProperties);
         } else {
             // NPUW is disabled, remove the key from the properties
             localProperties.erase(useNpuwKey);
         }
-    } else if (ov::npuw::GQACompiledModel::supports(model)) {
+    } else if (ov::npuw::GQACompiledModel::supports(originalModel)) {
         // Zero-config path: detect if the model suits the NPUW_GQA path
         _logger.info("Auto-detected NPUW_GQA path with no NPU_USE_NPUW set; routing through NPUW "
                      "automatically.");
         auto npuwProperties = localProperties;
         npuwProperties[useNpuwKey] = true;
-        return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), npuwProperties);
+        return ov::npuw::ICompiledModel::create(originalModel->clone(), shared_from_this(), npuwProperties);
     }
 
     // DEVICE_ID can be passed both as an index and as a platform name.
@@ -319,7 +319,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     localConfig.update(ov::intel_npu::compiler_version.name(), compiler->get_version());
 
     // Resolve HostCompile before batching so the selected mode controls subsequent model and batch handling.
-    if (should_use_host_compile_interpreter(model,
+    if (should_use_host_compile_interpreter(originalModel,
                                             compilerType,
                                             localConfig.has<COMPILATION_MODE>(),
                                             localConfig.get<DYNAMIC_SHAPE_TO_STATIC>())) {
@@ -328,6 +328,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             "for dynamic model (at least one input has a dynamic non-batch dimension, all input ranks static)");
         localConfig.update(ov::intel_npu::compilation_mode.name(), "HostCompile_Interpreter");
     }
+
+    // The compiled model reports the converted cache inputs to the caller, which allocates the caches from them.
+    const auto model = convert_paged_attention_inputs(originalModel);
 
     // Read the default or explicit compilation mode so automatic and user-selected HostCompile take the same path.
     // HostCompile dynamic models retain their dynamic dimensions for the VM runtime instead of plugin debatching.

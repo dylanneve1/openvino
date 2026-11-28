@@ -7,13 +7,74 @@
 #include <algorithm>
 #include <map>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include "intel_npu/utils/utils.hpp"
 #include "openvino/core/layout.hpp"
+#include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/xml_util/xml_serialize_util.hpp"
+#include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
 
 namespace intel_npu {
+
+namespace {
+
+// The cache layout of the PagedAttentionDMA kernel (vpux paged_attention_utils.hpp). Element `i` of a dims order is the
+// position of logical dim `i` of [NumBlocks, NumKVHeads, BlockSize, HeadSize] in the cache Parameter.
+constexpr size_t PAGED_ATTENTION_BLOCK_SIZE = 32;
+const std::vector<size_t> PAGED_ATTENTION_KEY_CACHE_ORDER = {0, 1, 2, 3};
+const std::vector<size_t> PAGED_ATTENTION_VALUE_CACHE_ORDER = {0, 1, 3, 2};
+
+std::string dims_order_to_string(const std::vector<size_t>& order) {
+    std::ostringstream stream;
+    for (size_t i = 0; i < order.size(); ++i) {
+        stream << (i == 0 ? "" : ",") << order[i];
+    }
+    return stream.str();
+}
+
+bool is_paged_attention(const std::shared_ptr<ov::Node>& node) {
+    return ov::is_type<ov::op::PagedAttentionExtension>(node);
+}
+
+}  // namespace
+
+std::shared_ptr<const ov::Model> convert_paged_attention_inputs(const std::shared_ptr<const ov::Model>& model) {
+    const auto ops = model->get_ops();
+    if (std::none_of(ops.begin(), ops.end(), is_paged_attention)) {
+        return model;
+    }
+
+    ov::pass::ConvertPagedAttnInputs::KVCacheConfig config;
+    config.keyCachePrecision = ov::element::f16;
+    config.valueCachePrecision = ov::element::f16;
+    config.inferencePrecision = ov::element::f16;
+    config.keyCacheBlockSize = PAGED_ATTENTION_BLOCK_SIZE;
+    config.valueCacheBlockSize = PAGED_ATTENTION_BLOCK_SIZE;
+    config.keyCacheDimOrder = PAGED_ATTENTION_KEY_CACHE_ORDER;
+    config.valueCacheDimOrder = PAGED_ATTENTION_VALUE_CACHE_ORDER;
+    // An f16 cache has no quantization parameters, so the head and block sizes stay as they are.
+    const auto keepCacheDims = [](const ov::element::Type&, bool, size_t, int64_t&, int64_t&) {};
+
+    auto converted = model->clone();
+    ov::pass::Manager manager(std::make_shared<ov::pass::PassConfig>(), "NPU:convert_paged_attention_inputs");
+    manager.register_pass<ov::pass::ConvertPagedAttnInputs>(config, keepCacheDims);
+    manager.run_passes(converted);
+
+    const auto keyCacheOrder = dims_order_to_string(PAGED_ATTENTION_KEY_CACHE_ORDER);
+    const auto valueCacheOrder = dims_order_to_string(PAGED_ATTENTION_VALUE_CACHE_ORDER);
+    for (const auto& op : converted->get_ops()) {
+        if (is_paged_attention(op)) {
+            ov::util::rt_info_set_user_data(op->get_rt_info(), "key_cache_dim_order", keyCacheOrder);
+            ov::util::rt_info_set_user_data(op->get_rt_info(), "value_cache_dim_order", valueCacheOrder);
+        }
+    }
+    return converted;
+}
 
 bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>& model,
                                          ov::intel_npu::CompilerType compilerType,
