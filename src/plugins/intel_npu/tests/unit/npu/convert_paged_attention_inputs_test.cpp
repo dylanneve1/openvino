@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <vector>
 
 #include "openvino/op/constant.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -155,6 +156,31 @@ TEST(PagedAttentionModeSelectionTest, NonPluginCompilerDoesNotSelectHostCompile)
     const auto converted = convert_paged_attention_inputs(make_paged_attention_model());
 
     EXPECT_FALSE(should_use_host_compile_interpreter(converted, ov::intel_npu::CompilerType::DRIVER, false, false));
+}
+
+TEST(PagedAttentionCacheInputsTest, CacheParametersAreInPlaceInputs) {
+    const auto converted = convert_paged_attention_inputs(make_paged_attention_model());
+
+    EXPECT_EQ(get_paged_attention_cache_inputs(converted), (std::vector<uint32_t>{3, 4}));
+}
+
+// A reader layer takes the caches of the layer that writes them: each cache input is listed once.
+TEST(PagedAttentionCacheInputsTest, SharedCachesAreListedOnce) {
+    const auto model = make_paged_attention_model();
+    const auto writer = find_paged_attention(model);
+    const auto reader = writer->clone_with_new_inputs(writer->input_values());
+    model->add_results({std::make_shared<ov::op::v0::Result>(reader->output(0))});
+
+    EXPECT_EQ(get_paged_attention_cache_inputs(model), (std::vector<uint32_t>{3, 4}));
+}
+
+TEST(PagedAttentionCacheInputsTest, ModelWithoutPagedAttentionHasNone) {
+    auto param = make_parameter(ov::element::f32, {1, 3, 16, 32});
+    auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    auto result = std::make_shared<ov::op::v0::Result>(relu);
+    const auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{param}, "relu");
+
+    EXPECT_TRUE(get_paged_attention_cache_inputs(model).empty());
 }
 
 TEST(PagedAttentionModeSelectionTest, ModelWithoutPagedAttentionIsNotDetected) {

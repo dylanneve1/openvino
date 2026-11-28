@@ -28,12 +28,14 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                              const std::shared_ptr<IGraph>& graph,
                              const Config& config,
                              const ov::AnyMap& properties,
-                             const std::optional<int64_t>& batchSize)
+                             const std::optional<int64_t>& batchSize,
+                             std::vector<uint32_t> inPlaceInputs)
     : ICompiledModel(model, plugin, nullptr, nullptr),
       _logger("CompiledModel", config.get<LOG_LEVEL>()),
       _device(device),
       _graph(graph),
       _batchSize(batchSize),
+      _inPlaceInputs(std::move(inPlaceInputs)),
       _propertiesManager(
           std::make_unique<CompiledModelPropertyManager>(config, properties, _device, _graph, _batchSize, _logger)) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::CompiledModel");
@@ -154,7 +156,8 @@ void CompiledModel::export_model(std::ostream& stream) const {
                                        compilerVersion,
                                        blobSizeAfterEncryption,
                                        _graph->get_compatibility_descriptor(),
-                                       _graph->get_blob_type())
+                                       _graph->get_blob_type(),
+                                       _inPlaceInputs)
         .write(stream);
 }
 
@@ -217,6 +220,10 @@ void CompiledModel::set_property(const ov::AnyMap& properties) {
 
 ov::Any CompiledModel::get_property(const std::string& name) const {
     return _propertiesManager->getProperty(name);
+}
+
+const std::vector<uint32_t>& CompiledModel::get_in_place_inputs() const {
+    return _inPlaceInputs;
 }
 
 const std::shared_ptr<IGraph>& CompiledModel::get_graph() const {

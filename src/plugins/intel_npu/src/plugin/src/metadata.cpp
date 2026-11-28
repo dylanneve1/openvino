@@ -125,6 +125,10 @@ std::optional<BlobType> MetadataBase::get_blob_type() const {
     return std::nullopt;
 }
 
+std::optional<std::vector<uint32_t>> MetadataBase::get_in_place_inputs() const {
+    return std::nullopt;
+}
+
 Metadata<METADATA_VERSION_2_0>::Metadata(uint64_t blobSize, const std::optional<OpenvinoVersion>& ovVersion)
     : MetadataBase{METADATA_VERSION_2_0, blobSize},
       _ovVersion{ovVersion.value_or(CURRENT_OPENVINO_VERSION)} {}
@@ -231,6 +235,31 @@ Metadata<METADATA_VERSION_2_7>::Metadata(uint64_t blobSize,
                                      compatibilityDescriptor},
       _blobType(blobType) {
     _version = METADATA_VERSION_2_7;
+}
+
+Metadata<METADATA_VERSION_2_8>::Metadata(uint64_t blobSize,
+                                         const std::optional<OpenvinoVersion>& ovVersion,
+                                         const std::optional<std::vector<uint64_t>>& initSizes,
+                                         const std::optional<int64_t> batchSize,
+                                         const std::optional<std::vector<ov::Layout>>& inputLayouts,
+                                         const std::optional<std::vector<ov::Layout>>& outputLayouts,
+                                         const std::optional<uint32_t> compilerVersion,
+                                         const std::optional<uint64_t>& blobSizeAfterEncryption,
+                                         const std::optional<std::string_view> compatibilityDescriptor,
+                                         BlobType blobType,
+                                         const std::vector<uint32_t>& inPlaceInputs)
+    : Metadata<METADATA_VERSION_2_7>{blobSize,
+                                     ovVersion,
+                                     initSizes,
+                                     batchSize,
+                                     inputLayouts,
+                                     outputLayouts,
+                                     compilerVersion,
+                                     blobSizeAfterEncryption,
+                                     compatibilityDescriptor,
+                                     blobType},
+      _inPlaceInputs(inPlaceInputs) {
+    _version = METADATA_VERSION_2_8;
 }
 
 void MetadataBase::read(BlobSource& source) {
@@ -375,6 +404,25 @@ std::optional<BlobType> Metadata<METADATA_VERSION_2_7>::get_blob_type() const {
     return _blobType;
 }
 
+void Metadata<METADATA_VERSION_2_8>::read_unchecked(BlobSource& source) {
+    Metadata<METADATA_VERSION_2_7>::read_unchecked(source);
+
+    uint64_t numberOfInPlaceInputs;
+    source.read_into_buffer(&numberOfInPlaceInputs, sizeof(numberOfInPlaceInputs));
+    OPENVINO_ASSERT(
+        numberOfInPlaceInputs <= (get_and_check_remaining_source_size(source) - FOOTER_SIZE) / sizeof(uint32_t),
+        "The number of in-place inputs read from the blob is too great relative to the size of the blob");
+
+    _inPlaceInputs.resize(numberOfInPlaceInputs);
+    if (numberOfInPlaceInputs > 0) {
+        source.read_into_buffer(_inPlaceInputs.data(), numberOfInPlaceInputs * sizeof(uint32_t));
+    }
+}
+
+std::optional<std::vector<uint32_t>> Metadata<METADATA_VERSION_2_8>::get_in_place_inputs() const {
+    return _inPlaceInputs;
+}
+
 void Metadata<METADATA_VERSION_2_0>::read_as_text(const std::map<std::string, std::string, std::less<>>& textAttrs) {
     const auto it = textAttrs.find(MetadataTextKeys::OV);
     if (it == textAttrs.end()) {
@@ -509,6 +557,17 @@ void Metadata<METADATA_VERSION_2_7>::write_without_footer(std::ostream& stream) 
     stream.write(reinterpret_cast<const char*>(&blobType), sizeof(blobType));
 }
 
+void Metadata<METADATA_VERSION_2_8>::write_without_footer(std::ostream& stream) {
+    Metadata<METADATA_VERSION_2_7>::write_without_footer(stream);
+
+    const uint64_t numberOfInPlaceInputs = _inPlaceInputs.size();
+    stream.write(reinterpret_cast<const char*>(&numberOfInPlaceInputs), sizeof(numberOfInPlaceInputs));
+    if (numberOfInPlaceInputs > 0) {
+        stream.write(reinterpret_cast<const char*>(_inPlaceInputs.data()),
+                     static_cast<std::streamsize>(numberOfInPlaceInputs * sizeof(uint32_t)));
+    }
+}
+
 void Metadata<METADATA_VERSION_2_0>::write_as_text(std::ostream& stream) {
     const uint16_t meta_major = MetadataBase::get_major(_version);
     const uint16_t meta_minor = MetadataBase::get_minor(_version);
@@ -575,6 +634,9 @@ std::unique_ptr<MetadataBase> create_metadata(uint32_t version, uint64_t blobSiz
     case METADATA_VERSION_2_7:
         logger.debug("Creating a metadata object of version 2.7");
         return std::make_unique<Metadata<METADATA_VERSION_2_7>>(blobSize);
+    case METADATA_VERSION_2_8:
+        logger.debug("Creating a metadata object of version 2.8");
+        return std::make_unique<Metadata<METADATA_VERSION_2_8>>(blobSize);
     default:
         OPENVINO_THROW("Metadata version is not supported! Imported blob metadata version: ",
                        MetadataBase::get_major(version),

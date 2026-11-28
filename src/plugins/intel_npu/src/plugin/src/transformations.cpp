@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -78,6 +79,25 @@ std::shared_ptr<const ov::Model> convert_paged_attention_inputs(const std::share
         }
     }
     return converted;
+}
+
+std::vector<uint32_t> get_paged_attention_cache_inputs(const std::shared_ptr<const ov::Model>& model) {
+    constexpr size_t keyCachePort = 3;
+    constexpr size_t valueCachePort = 4;
+
+    std::set<uint32_t> cacheInputs;
+    for (const auto& op : model->get_ops()) {
+        if (!is_paged_attention(op)) {
+            continue;
+        }
+        for (const size_t port : {keyCachePort, valueCachePort}) {
+            const auto parameter = ov::as_type_ptr<ov::op::v0::Parameter>(op->get_input_node_shared_ptr(port));
+            if (parameter != nullptr) {
+                cacheInputs.insert(static_cast<uint32_t>(model->get_parameter_index(parameter)));
+            }
+        }
+    }
+    return {cacheInputs.begin(), cacheInputs.end()};
 }
 
 bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>& model,

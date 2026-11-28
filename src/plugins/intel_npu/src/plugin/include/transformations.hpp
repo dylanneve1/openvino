@@ -54,6 +54,13 @@ bool has_paged_attention(const std::shared_ptr<const ov::Model>& model);
  */
 std::shared_ptr<const ov::Model> convert_paged_attention_inputs(const std::shared_ptr<const ov::Model>& model);
 
+/**
+ * @brief Finds the inputs a PagedAttention node writes into: the Parameters on its key cache and value cache ports.
+ * @param model The OpenVINO model to inspect
+ * @return The indices of those Parameters in the model inputs, in ascending order, each listed once
+ */
+std::vector<uint32_t> get_paged_attention_cache_inputs(const std::shared_ptr<const ov::Model>& model);
+
 namespace batch_helpers {
 
 /**

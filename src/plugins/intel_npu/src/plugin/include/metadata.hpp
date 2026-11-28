@@ -80,6 +80,11 @@ public:
 
     virtual std::optional<BlobType> get_blob_type() const;
 
+    /**
+     * @returns The indices of the inputs the compiled model writes into, e.g. the PagedAttention caches.
+     */
+    virtual std::optional<std::vector<uint32_t>> get_in_place_inputs() const;
+
     virtual ~MetadataBase() = default;
 
     /**
@@ -162,11 +167,12 @@ constexpr uint32_t METADATA_VERSION_2_4{MetadataBase::make_version(2, 4)};
 constexpr uint32_t METADATA_VERSION_2_5{MetadataBase::make_version(2, 5)};
 constexpr uint32_t METADATA_VERSION_2_6{MetadataBase::make_version(2, 6)};
 constexpr uint32_t METADATA_VERSION_2_7{MetadataBase::make_version(2, 7)};
+constexpr uint32_t METADATA_VERSION_2_8{MetadataBase::make_version(2, 8)};
 
 /**
  * @brief Current metadata version.
  */
-constexpr uint32_t CURRENT_METADATA_VERSION{METADATA_VERSION_2_7};
+constexpr uint32_t CURRENT_METADATA_VERSION{METADATA_VERSION_2_8};
 
 constexpr uint16_t CURRENT_METADATA_MAJOR_VERSION{MetadataBase::get_major(CURRENT_METADATA_VERSION)};
 constexpr uint16_t CURRENT_METADATA_MINOR_VERSION{MetadataBase::get_minor(CURRENT_METADATA_VERSION)};
@@ -454,6 +460,37 @@ protected:
 
 private:
     BlobType _blobType;
+};
+
+/**
+ * @brief Stores the indices of the inputs the compiled model writes into.
+ * @details The indices follow the order in which OV parses the inputs. A tensor set on such an input must be used by
+ * the device without a copy, otherwise the writes would not reach the caller.
+ */
+template <>
+class Metadata<METADATA_VERSION_2_8> : public Metadata<METADATA_VERSION_2_7> {
+public:
+    Metadata(uint64_t blobSize,
+             const std::optional<OpenvinoVersion>& ovVersion = std::nullopt,
+             const std::optional<std::vector<uint64_t>>& initSizes = std::nullopt,
+             const std::optional<int64_t> batchSize = std::nullopt,
+             const std::optional<std::vector<ov::Layout>>& inputLayouts = std::nullopt,
+             const std::optional<std::vector<ov::Layout>>& outputLayouts = std::nullopt,
+             const std::optional<uint32_t> compilerVersion = std::nullopt,
+             const std::optional<uint64_t>& blobSizeAfterEncryption = std::nullopt,
+             const std::optional<std::string_view> compatibilityDescriptor = std::nullopt,
+             BlobType blobType = BlobType::ELF,
+             const std::vector<uint32_t>& inPlaceInputs = {});
+
+    std::optional<std::vector<uint32_t>> get_in_place_inputs() const override;
+
+protected:
+    void read_unchecked(BlobSource& source) override;
+
+    void write_without_footer(std::ostream& stream) override;
+
+private:
+    std::vector<uint32_t> _inPlaceInputs;
 };
 
 /**
