@@ -19,8 +19,9 @@ namespace intel_npu {
 /**
  * @brief Decides whether a model with at least one dynamic non-batch dimension (bounded or unbounded) in its inputs
  * should be compiled with the 'HostCompile_Interpreter' compilation mode. Only the inputs are inspected, since the
- * output shapes of some models cannot be inferred. Models whose only dynamic input dimension is the batch, and models
- * with any dynamic-rank input, are rejected. This is a pure predicate: it does not read from or mutate any Config. The
+ * output shapes of some models cannot be inferred. A model with a PagedAttention node is selected whatever its
+ * dynamic dimensions are. Other models whose only dynamic input dimension is the batch, and models with any
+ * dynamic-rank input, are rejected. This is a pure predicate: it does not read from or mutate any Config. The
  * caller is responsible for updating the config when this returns true.
  * @param model The OpenVINO model to inspect
  * @param compilerType The resolved compiler type
@@ -32,6 +33,13 @@ bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>&
                                          ov::intel_npu::CompilerType compilerType,
                                          bool compilationModeSet,
                                          bool dynamicShapeToStatic);
+
+/**
+ * @brief Checks whether the model has a PagedAttention node
+ * @param model The OpenVINO model to inspect
+ * @return true if at least one op of the model is a PagedAttention node
+ */
+bool has_paged_attention(const std::shared_ptr<const ov::Model>& model);
 
 /**
  * @brief Gives the key and value cache Parameters of every PagedAttention node the layout the NPU compiler takes:

@@ -43,9 +43,13 @@ bool is_paged_attention(const std::shared_ptr<ov::Node>& node) {
 
 }  // namespace
 
-std::shared_ptr<const ov::Model> convert_paged_attention_inputs(const std::shared_ptr<const ov::Model>& model) {
+bool has_paged_attention(const std::shared_ptr<const ov::Model>& model) {
     const auto ops = model->get_ops();
-    if (std::none_of(ops.begin(), ops.end(), is_paged_attention)) {
+    return std::any_of(ops.begin(), ops.end(), is_paged_attention);
+}
+
+std::shared_ptr<const ov::Model> convert_paged_attention_inputs(const std::shared_ptr<const ov::Model>& model) {
+    if (!has_paged_attention(model)) {
         return model;
     }
 
@@ -101,6 +105,12 @@ bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>&
     const auto& modelInputs = model->inputs();
     if (!std::all_of(modelInputs.begin(), modelInputs.end(), hasStaticRank)) {
         return false;
+    }
+
+    // PagedAttention runs on NPU only through HostCompile. Its token, sequence and block dims are all dim 0, which
+    // the rule below would take for a batch.
+    if (has_paged_attention(model)) {
+        return true;
     }
 
     return std::any_of(modelInputs.begin(), modelInputs.end(), isDynamicPort);

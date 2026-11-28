@@ -318,19 +318,21 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     localConfig.update(ov::intel_npu::compiler_version.name(), compiler->get_version());
 
+    // The compiled model reports the converted cache inputs to the caller, which allocates the caches from them.
+    const auto model = convert_paged_attention_inputs(originalModel);
+    const bool hasPagedAttention = has_paged_attention(model);
+
     // Resolve HostCompile before batching so the selected mode controls subsequent model and batch handling.
-    if (should_use_host_compile_interpreter(originalModel,
+    if (should_use_host_compile_interpreter(model,
                                             compilerType,
                                             localConfig.has<COMPILATION_MODE>(),
                                             localConfig.get<DYNAMIC_SHAPE_TO_STATIC>())) {
-        _logger.info(
-            "NPU_COMPILATION_MODE not set; selecting 'HostCompile_Interpreter' "
-            "for dynamic model (at least one input has a dynamic non-batch dimension, all input ranks static)");
+        _logger.info("NPU_COMPILATION_MODE not set; selecting 'HostCompile_Interpreter' for %s",
+                     hasPagedAttention ? "PagedAttention model"
+                                       : "dynamic model (at least one input has a dynamic non-batch dimension, all "
+                                         "input ranks static)");
         localConfig.update(ov::intel_npu::compilation_mode.name(), "HostCompile_Interpreter");
     }
-
-    // The compiled model reports the converted cache inputs to the caller, which allocates the caches from them.
-    const auto model = convert_paged_attention_inputs(originalModel);
 
     // Read the default or explicit compilation mode so automatic and user-selected HostCompile take the same path.
     // HostCompile dynamic models retain their dynamic dimensions for the VM runtime instead of plugin debatching.
@@ -366,9 +368,10 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             updateBatchMode(ov::intel_npu::BatchMode::AUTO);
         }
 
-        if (useDynamicGraphForDynamicModel) {
-            // Preserve the dynamic model for HostCompile by skipping plugin-side batching.
-            _logger.info("HostCompile compilation bypasses plugin-side batch handling.");
+        if (useDynamicGraphForDynamicModel || hasPagedAttention) {
+            // Preserve the dynamic model for HostCompile by skipping plugin-side batching. Dim 0 of a PagedAttention
+            // model counts tokens, sequences or cache blocks, never a batch.
+            _logger.info("HostCompile or PagedAttention compilation bypasses plugin-side batch handling.");
             updateBatchMode(ov::intel_npu::BatchMode::COMPILER);
         } else {
             // Handle models with variables (states)
@@ -383,7 +386,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         }
     } else {
         // If the model contains states, it is not supported when handling batching on the plugin
-        shouldHandleBatching = !useDynamicGraphForDynamicModel && model->get_variables().empty();
+        shouldHandleBatching = !useDynamicGraphForDynamicModel && !hasPagedAttention && model->get_variables().empty();
     }
 
     if (shouldHandleBatching) {

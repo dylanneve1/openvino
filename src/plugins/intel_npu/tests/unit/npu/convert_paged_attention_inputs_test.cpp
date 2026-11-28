@@ -136,4 +136,35 @@ TEST(ConvertPagedAttentionInputsTest, ModelWithoutPagedAttentionIsReturnedAsIs) 
     EXPECT_EQ(convert_paged_attention_inputs(model), model);
 }
 
+// After the conversion every dynamic dim of a PagedAttention model is dim 0, which alone would mean plugin batching.
+TEST(PagedAttentionModeSelectionTest, ConvertedModelSelectsHostCompile) {
+    const auto converted = convert_paged_attention_inputs(make_paged_attention_model());
+    ASSERT_TRUE(has_paged_attention(converted));
+    ASSERT_FALSE(batch_helpers::checkModelDynamicDims(converted));
+
+    EXPECT_TRUE(should_use_host_compile_interpreter(converted, ov::intel_npu::CompilerType::PLUGIN, false, false));
+}
+
+TEST(PagedAttentionModeSelectionTest, ExplicitCompilationModeIsNotOverridden) {
+    const auto converted = convert_paged_attention_inputs(make_paged_attention_model());
+
+    EXPECT_FALSE(should_use_host_compile_interpreter(converted, ov::intel_npu::CompilerType::PLUGIN, true, false));
+}
+
+TEST(PagedAttentionModeSelectionTest, NonPluginCompilerDoesNotSelectHostCompile) {
+    const auto converted = convert_paged_attention_inputs(make_paged_attention_model());
+
+    EXPECT_FALSE(should_use_host_compile_interpreter(converted, ov::intel_npu::CompilerType::DRIVER, false, false));
+}
+
+TEST(PagedAttentionModeSelectionTest, ModelWithoutPagedAttentionIsNotDetected) {
+    auto param = make_parameter(ov::element::f32, {-1, 3, 16, 32});
+    auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    auto result = std::make_shared<ov::op::v0::Result>(relu);
+    const auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{param}, "relu");
+
+    EXPECT_FALSE(has_paged_attention(model));
+    EXPECT_FALSE(should_use_host_compile_interpreter(model, ov::intel_npu::CompilerType::PLUGIN, false, false));
+}
+
 }  // namespace
