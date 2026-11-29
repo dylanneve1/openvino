@@ -108,8 +108,8 @@ TEST(ConvertPagedAttentionInputsTest, CachesTakeTheNpuLayout) {
     const auto valueCache = pa->get_input_node_shared_ptr(VALUE_CACHE_PORT);
     EXPECT_EQ(keyCache->get_element_type(), ov::element::f16);
     EXPECT_EQ(valueCache->get_element_type(), ov::element::f16);
-    EXPECT_EQ(keyCache->get_output_partial_shape(0), ov::PartialShape({-1, NUM_KV_HEADS, 32, QK_HEAD_SIZE}));
-    EXPECT_EQ(valueCache->get_output_partial_shape(0), ov::PartialShape({-1, NUM_KV_HEADS, V_HEAD_SIZE, 32}));
+    EXPECT_EQ(keyCache->get_output_partial_shape(0), ov::PartialShape({-1, NUM_KV_HEADS, 64, QK_HEAD_SIZE}));
+    EXPECT_EQ(valueCache->get_output_partial_shape(0), ov::PartialShape({-1, NUM_KV_HEADS, V_HEAD_SIZE, 64}));
     EXPECT_TRUE(ov::is_keep_const_precision(keyCache));
     EXPECT_TRUE(ov::is_keep_const_precision(valueCache));
     EXPECT_EQ(user_data(*pa, "key_cache_dim_order"), "0,1,2,3");

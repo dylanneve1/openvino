@@ -29,7 +29,7 @@ namespace {
 constexpr size_t NUM_Q_HEADS = 4;
 constexpr size_t NUM_KV_HEADS = 2;
 constexpr size_t HEAD_SIZE = 64;
-constexpr size_t BLOCK_SIZE = 32;
+constexpr size_t BLOCK_SIZE = 64;
 constexpr size_t NUM_BLOCKS = 8;
 constexpr float SCALE = 0.125f;
 constexpr double OUTPUT_TOLERANCE = 1e-2;
@@ -252,10 +252,10 @@ TEST_P(InferPagedAttentionTests, CachesHoldEveryTokenAfterTwoCalls) {
     std::fill_n(keyCache.data<ov::float16>(), keyCache.get_size(), ov::float16(0.0f));
     std::fill_n(valueCache.data<ov::float16>(), valueCache.get_size(), ov::float16(0.0f));
 
-    // Prefill of 40 and 7 tokens, then decode of 1 next to a 30-token prefill continuation: both sequences cross a
+    // Prefill of 80 and 7 tokens, then decode of 1 next to a 60-token prefill continuation: both sequences cross a
     // block boundary, one inside a call and one between the calls.
     std::vector<Sequence> sequences{{{5, 2}, {}, {}, 0}, {{0, 7}, {}, {}, 0}};
-    const std::vector<Step> steps{{40, 7}, {1, 30}};
+    const std::vector<Step> steps{{80, 7}, {1, 60}};
 
     std::mt19937 generator(7);
     constexpr size_t qRow = NUM_Q_HEADS * HEAD_SIZE;
