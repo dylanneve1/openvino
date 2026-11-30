@@ -42,15 +42,16 @@ bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>&
 bool has_paged_attention(const std::shared_ptr<const ov::Model>& model);
 
 /**
- * @brief Gives the key and value cache Parameters of every PagedAttention node the layout the NPU compiler takes:
- * f16, BlockSize 32, the key cache [NumBlocks, NumKVHeads, BlockSize, QKHeadSize] and the value cache
+ * @brief Gives the untyped key and value cache Parameters of every PagedAttention node the layout the NPU compiler
+ * takes: f16, BlockSize 64, the key cache [NumBlocks, NumKVHeads, BlockSize, QKHeadSize] and the value cache
  * [NumBlocks, NumKVHeads, VHeadSize, BlockSize]. The cache shapes come from ConvertPagedAttnInputs, which reads the
  * head counts and head sizes from the rt_info of the PagedAttention node. Each PagedAttention node records both dims
  * orders in its user rt_info ("key_cache_dim_order", "value_cache_dim_order"), which reaches the compiler through the
  * serialized model. ConvertPagedAttnInputs marks the cache Parameters with keep_const_precision, so precision
- * conversion leaves them f16.
+ * conversion leaves them f16. A cache Parameter of a static element type was typed by the caller: its type, shape and
+ * dims order rt_info are kept, and the compiler checks them.
  * @param model The OpenVINO model to inspect
- * @return The model itself if it has no PagedAttention node, otherwise a converted clone
+ * @return The model itself if it has no untyped PagedAttention cache, otherwise a converted clone
  */
 std::shared_ptr<const ov::Model> convert_paged_attention_inputs(const std::shared_ptr<const ov::Model>& model);
 

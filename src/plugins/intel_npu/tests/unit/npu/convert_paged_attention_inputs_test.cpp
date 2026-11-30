@@ -99,6 +99,14 @@ std::string user_data(const ov::Node& node, const std::string& key) {
     return it == rtInfo.end() ? std::string() : it->second.as<std::string>();
 }
 
+void type_cache(const std::shared_ptr<ov::Model>& model, size_t port, const ov::PartialShape& shape) {
+    const auto pa = find_paged_attention(model);
+    const auto cache = ov::as_type_ptr<ov::op::v0::Parameter>(pa->get_input_node_shared_ptr(port));
+    cache->set_element_type(ov::element::f16);
+    cache->set_partial_shape(shape);
+    model->validate_nodes_and_infer_types();
+}
+
 TEST(ConvertPagedAttentionInputsTest, CachesTakeTheNpuLayout) {
     const auto converted = convert_paged_attention_inputs(make_paged_attention_model());
     const auto pa = find_paged_attention(converted);
@@ -126,6 +134,37 @@ TEST(ConvertPagedAttentionInputsTest, OriginalModelIsUnchanged) {
     EXPECT_EQ(pa->get_input_element_type(KEY_CACHE_PORT), ov::element::dynamic);
     EXPECT_TRUE(pa->get_input_partial_shape(VALUE_CACHE_PORT).is_dynamic());
     EXPECT_TRUE(user_data(*pa, "value_cache_dim_order").empty());
+}
+
+// The caller owns the caches it typed: the compiler checks their layout, and rejects one it does not support.
+TEST(ConvertPagedAttentionInputsTest, CallerTypedCachesAreKept) {
+    const auto model = make_paged_attention_model();
+    const ov::PartialShape cpuLikeValueCache{-1, NUM_KV_HEADS, 32, V_HEAD_SIZE};
+    type_cache(model, KEY_CACHE_PORT, {-1, NUM_KV_HEADS, 32, QK_HEAD_SIZE});
+    type_cache(model, VALUE_CACHE_PORT, cpuLikeValueCache);
+    const auto pa = std::const_pointer_cast<ov::op::PagedAttentionExtension>(find_paged_attention(model));
+    ov::util::rt_info_set_user_data(pa->get_rt_info(), "value_cache_dim_order", "0,1,2,3");
+
+    EXPECT_EQ(convert_paged_attention_inputs(model), model);
+    EXPECT_EQ(pa->get_input_partial_shape(VALUE_CACHE_PORT), cpuLikeValueCache);
+    EXPECT_EQ(user_data(*pa, "value_cache_dim_order"), "0,1,2,3");
+    EXPECT_TRUE(user_data(*pa, "key_cache_dim_order").empty());
+}
+
+TEST(ConvertPagedAttentionInputsTest, OnlyUntypedCacheIsConverted) {
+    const auto model = make_paged_attention_model();
+    const ov::PartialShape keyCache{-1, NUM_KV_HEADS, 32, QK_HEAD_SIZE};
+    type_cache(model, KEY_CACHE_PORT, keyCache);
+
+    const auto converted = convert_paged_attention_inputs(model);
+    const auto pa = find_paged_attention(converted);
+    ASSERT_NE(pa, nullptr);
+    EXPECT_EQ(pa->get_input_element_type(KEY_CACHE_PORT), ov::element::f16);
+    EXPECT_EQ(pa->get_input_partial_shape(KEY_CACHE_PORT), keyCache);
+    EXPECT_EQ(pa->get_input_element_type(VALUE_CACHE_PORT), ov::element::f16);
+    EXPECT_EQ(pa->get_input_partial_shape(VALUE_CACHE_PORT), ov::PartialShape({-1, NUM_KV_HEADS, V_HEAD_SIZE, 64}));
+    EXPECT_TRUE(user_data(*pa, "key_cache_dim_order").empty());
+    EXPECT_EQ(user_data(*pa, "value_cache_dim_order"), "0,1,3,2");
 }
 
 TEST(ConvertPagedAttentionInputsTest, ModelWithoutPagedAttentionIsReturnedAsIs) {
