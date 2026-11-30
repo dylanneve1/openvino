@@ -184,6 +184,7 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
 void ZeroDynamicInferRequest::infer_async() {
     _logger.debug("infer_async - started");
     OV_ITT_TASK_CHAIN(ZERO_INFER, itt::domains::LevelZeroBackend, "infer_async", "start");
+    sync_inputs_reshaped_in_place();
     // Create (or reuse) the dynamic pipeline first. Shape prediction now runs through the pipeline instance and
     // shares the pipeline-owned VM execution context with execution.
     prepare_inputs();
@@ -204,6 +205,30 @@ void ZeroDynamicInferRequest::infer_async() {
 
     OV_ITT_TASK_NEXT(ZERO_INFER, "push");
     _pipeline->push();
+}
+
+// The Level Zero tensor keeps the shape the user tensor had when it was set, and set_tensor ignores the same tensor
+// object set again. A user tensor reshaped in place since (ov::ITensor::set_shape, e.g. the output tensor of another
+// request) is synced again here, so the command list and the output shape prediction see its current shape.
+void ZeroDynamicInferRequest::sync_inputs_reshaped_in_place() {
+    for (size_t inputIndex = 0; inputIndex < _userInputTensors.size(); ++inputIndex) {
+        if (is_batched_input(inputIndex) || _metadata.inputs.at(inputIndex).isShapeTensor) {
+            continue;
+        }
+
+        const auto& userTensor = get_user_input(inputIndex);
+        const auto& levelZeroTensor = get_level_zero_input(inputIndex);
+        if (userTensor == nullptr || levelZeroTensor == nullptr ||
+            userTensor->get_shape() == levelZeroTensor->get_shape()) {
+            continue;
+        }
+
+        _logger.debug("sync_inputs_reshaped_in_place - input %zu reshaped in place from %s to %s",
+                      inputIndex,
+                      levelZeroTensor->get_shape().to_string().c_str(),
+                      userTensor->get_shape().to_string().c_str());
+        sync_zero_tensor_with_graph({inputIndex, FoundPort::Type::INPUT}, userTensor);
+    }
 }
 
 void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& predictedShapes) {

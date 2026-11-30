@@ -388,6 +388,53 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
                             "CompileAndInferWithIncreasedSize_fourth");
 }
 
+// Reshape one input tensor in place between inferences, as a caller does with the output tensor of another request:
+// set again as the same object, then not set again at all. The request must follow the current shape each time.
+TEST_P(InferWithHostCompileTests, CompileAndInferWithInputReshapedInPlace) {
+    // Skip test according to plugin specific disabledTestPatterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    if (!isTargetDevice) {
+        GTEST_SKIP() << "Skip test for current device";
+    }
+
+    auto model = createModelByName(selectedModelName);
+    auto setupResult = prepareRuntimeCompareContext(model);
+    if (setupResult.status == RuntimeCompareStatus::fail) {
+        FAIL() << setupResult.message;
+    }
+    if (setupResult.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setupResult.message;
+    }
+    auto& testContext = setupResult.context;
+
+    const auto elementType = model->input().get_element_type();
+    const ov::Shape largeShape = makeInputShape(model, 1, true);
+    const ov::Shape smallShape = makeInputShape(model, 1, false);
+    ASSERT_NE(largeShape, smallShape);
+
+    ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(elementType, largeShape, 100, 0);
+    setInputInferAndCompare(model,
+                            testContext.reqDynamic,
+                            testContext.reqReference,
+                            inTensor,
+                            "CompileAndInferWithInputReshapedInPlace_large");
+
+    inTensor.set_shape(smallShape);
+    ov::test::utils::create_and_fill_tensor(elementType, smallShape, 100, 0, 1, 2).copy_to(inTensor);
+    setInputInferAndCompare(model,
+                            testContext.reqDynamic,
+                            testContext.reqReference,
+                            inTensor,
+                            "CompileAndInferWithInputReshapedInPlace_small_set_again");
+
+    inTensor.set_shape(largeShape);
+    ov::test::utils::create_and_fill_tensor(elementType, largeShape, 100, 0, 1, 3).copy_to(inTensor);
+    inferAndCompare(model,
+                    testContext.reqDynamic,
+                    testContext.reqReference,
+                    "CompileAndInferWithInputReshapedInPlace_large_not_set_again");
+}
+
 // Exercise imported Level Zero tensors and verify output correctness and runtime state transitions for host-backed
 // input/output tensors.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
