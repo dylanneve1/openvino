@@ -17,6 +17,12 @@
 namespace intel_npu {
 
 /**
+ * @brief The BlockSize of the PagedAttention caches, the only one the NPU compiler accepts. The plugin gives it to the
+ * caches it converts and publishes it in the runtime model rt_info (ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE).
+ */
+constexpr size_t PAGED_ATTENTION_BLOCK_SIZE = 64;
+
+/**
  * @brief Decides whether a model with at least one dynamic non-batch dimension (bounded or unbounded) in its inputs
  * should be compiled with the 'HostCompile_Interpreter' compilation mode. Only the inputs are inspected, since the
  * output shapes of some models cannot be inferred. A model with a PagedAttention node is selected whatever its

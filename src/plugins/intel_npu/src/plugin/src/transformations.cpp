@@ -26,7 +26,6 @@ namespace {
 
 // The cache layout of the PagedAttentionDMA kernel (vpux paged_attention_utils.hpp). Element `i` of a dims order is the
 // position of logical dim `i` of [NumBlocks, NumKVHeads, BlockSize, HeadSize] in the cache Parameter.
-constexpr size_t PAGED_ATTENTION_BLOCK_SIZE = 64;
 const std::vector<size_t> PAGED_ATTENTION_KEY_CACHE_ORDER = {0, 1, 2, 3};
 const std::vector<size_t> PAGED_ATTENTION_VALUE_CACHE_ORDER = {0, 1, 3, 2};
 

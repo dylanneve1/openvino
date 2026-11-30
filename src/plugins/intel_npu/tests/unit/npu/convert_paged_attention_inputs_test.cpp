@@ -12,6 +12,9 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/xml_util/xml_serialize_util.hpp"
 #include "transformations.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
@@ -220,6 +223,36 @@ TEST(PagedAttentionCacheInputsTest, ModelWithoutPagedAttentionHasNone) {
     const auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{param}, "relu");
 
     EXPECT_TRUE(get_paged_attention_cache_inputs(model).empty());
+}
+
+// Compiled offline, without a device. Importing a blob needs a device: the behavior test checks the imported model.
+TEST(PagedAttentionRuntimeModelTest, BlockSizeIsPublishedAfterCompile) {
+    const auto model = make_paged_attention_model();
+    for (size_t port : {size_t{0}, size_t{1}, size_t{2}}) {
+        const auto activation = ov::as_type_ptr<ov::op::v0::Parameter>(model->input(port).get_node_shared_ptr());
+        activation->set_element_type(ov::element::f16);
+    }
+    model->validate_nodes_and_infer_types();
+
+    ov::Core core;
+    const auto compiledModel =
+        core.compile_model(model, "NPU", {{ov::intel_npu::platform.name(), ov::intel_npu::Platform::NPU5010}});
+    const auto runtimeModel = compiledModel.get_runtime_model();
+    ASSERT_TRUE(runtimeModel->has_rt_info(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE));
+    EXPECT_EQ(runtimeModel->get_rt_info<size_t>(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE),
+              PAGED_ATTENTION_BLOCK_SIZE);
+}
+
+TEST(PagedAttentionRuntimeModelTest, ModelWithoutPagedAttentionHasNoBlockSize) {
+    auto param = make_parameter(ov::element::f32, {1, 3, 16, 32});
+    auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    auto result = std::make_shared<ov::op::v0::Result>(relu);
+    const auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{param}, "relu");
+
+    ov::Core core;
+    const auto compiledModel =
+        core.compile_model(model, "NPU", {{ov::intel_npu::platform.name(), ov::intel_npu::Platform::NPU5010}});
+    EXPECT_FALSE(compiledModel.get_runtime_model()->has_rt_info(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE));
 }
 
 TEST(PagedAttentionModeSelectionTest, ModelWithoutPagedAttentionIsNotDetected) {

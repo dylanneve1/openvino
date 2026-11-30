@@ -18,6 +18,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/openvino.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 
 namespace ov {
@@ -389,6 +390,27 @@ const std::vector<ov::AnyMap> pagedAttentionConfigs = {{{"NPU_COMPILER_TYPE", "P
 // HostTensor: caches from the compiled model's context, set before the first call. RequestTensor: the request's own
 // cache tensors, resized in place.
 const std::vector<std::string> cacheSources = {"HostTensor", "RequestTensor"};
+
+// GenAI sizes its block tables from the block size the runtime model publishes; an imported blob must publish it too.
+TEST_P(InferPagedAttentionTests, RuntimeModelPublishesBlockSize) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+    if (!isTargetDevice) {
+        GTEST_SKIP() << "Skip test for current device";
+    }
+
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(makePagedAttentionModel(), target_device, configuration));
+    std::stringstream blob;
+    OV_ASSERT_NO_THROW(compiledModel.export_model(blob));
+    ov::CompiledModel importedModel;
+    OV_ASSERT_NO_THROW(importedModel = core.import_model(blob, target_device, configuration));
+
+    for (const auto& model : {compiledModel, importedModel}) {
+        const auto runtimeModel = model.get_runtime_model();
+        ASSERT_TRUE(runtimeModel->has_rt_info(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE));
+        EXPECT_EQ(runtimeModel->get_rt_info<size_t>(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE), BLOCK_SIZE);
+    }
+}
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferPagedAttentionTests,
