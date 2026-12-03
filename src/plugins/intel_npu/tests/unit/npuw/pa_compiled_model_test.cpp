@@ -355,10 +355,11 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
             table_begins.push_back(static_cast<int32_t>(table.size()));
         }
         if (embeds_width > 0) {
+            // Embeddings of about unit scale, as an embedding table gives them.
             ov::Tensor embeds(ov::element::f32, {ids.size(), embeds_width});
             for (std::size_t i = 0; i < ids.size(); ++i) {
                 for (std::size_t j = 0; j < embeds_width; ++j) {
-                    embeds.data<float>()[i * embeds_width + j] = 0.5f * std::sin(0.37f * ids[i] + 0.11f * j);
+                    embeds.data<float>()[i * embeds_width + j] = 2.f * std::sin(0.37f * ids[i] + 0.11f * j);
                 }
             }
             request.set_tensor("inputs_embeds", embeds);
