@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -125,7 +126,7 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         }
         const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(model->input(name).get_node_shared_ptr());
         ov::PartialShape shape{1, -1};
-        if (param->get_any_name() == "inputs_embeds") {
+        if (std::string(name) == "inputs_embeds") {
             if (param->get_partial_shape().rank() != 2 || hidden.is_dynamic()) {
                 return false;
             }
