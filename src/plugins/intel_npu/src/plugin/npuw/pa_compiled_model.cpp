@@ -202,7 +202,11 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
     }
     derived->reshape(shapes);
     for (const auto& node : derived->get_ops()) {
-        if (ov::is_type<ov::op::PagedAttentionExtension>(node) && node->get_input_shape(0)[0] != chunk_size) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        const auto& queries = node->get_input_partial_shape(0);
+        if (queries.is_dynamic() || queries[0] != static_cast<int64_t>(chunk_size)) {
             return nullptr;  // The layers do not keep the token count
         }
     }
