@@ -138,7 +138,8 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
         return false;
     }
     const auto& lshape = outputs.front().get_partial_shape();
-    return lshape.rank().is_static() && lshape.rank().get_length() == 3 && lshape[1].is_static() &&
+    // [tokens, 1, vocab], the 1 dynamic when an input of the model has its dimensions all dynamic.
+    return lshape.rank().is_static() && lshape.rank().get_length() == 3 && lshape[1].compatible(1) &&
            lshape[2].is_static();
 }
 
@@ -637,7 +638,7 @@ void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
     };
     const auto& lm_head = m_lm_head_request->get_compiled_model();
     m_sampled_hidden = sized(lm_head->inputs().front());
-    m_chunked_logits = sized(get_outputs().front());
+    m_chunked_logits = sized(lm_head->outputs().front());
 
     const bool verbose = ov::npuw::get_log_level() >= ov::npuw::LogLevel::Verbose;
     std::ostringstream plan;
