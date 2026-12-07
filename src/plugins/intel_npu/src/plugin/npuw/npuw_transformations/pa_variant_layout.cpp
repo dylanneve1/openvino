@@ -5,6 +5,7 @@
 #include "pa_variant_layout.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,8 @@ std::shared_ptr<ov::Node> reshape_const_for(const ov::PartialShape& shape) {
 }  // anonymous namespace
 
 bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    // EXPERIMENT: keep the tokens in the batch position, [tokens, 1, ...].
+    const bool keep_layout = std::getenv("PA_EXP_KEEP_LAYOUT") != nullptr;
     // Gemma models take an embedding per layer for every token, [tokens, 1, layers, embedding size].
     // The model has these dimensions all dynamic, which the shapes after them inherit, so the
     // last two are pinned first, to those of what reads the input.
@@ -68,6 +71,9 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
                 node->input(i).replace_source_output(value);
             }
         }
+        if (keep_layout) {
+            continue;
+        }
         // The result returns to the layers through a Reshape. Its target was
         // [tokens, 1, heads, head_size] and becomes [1, tokens, heads, head_size].
         for (const auto& reader : node->output(0).get_target_inputs()) {
@@ -77,6 +83,17 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
             std::swap(shape[0], shape[1]);
             reader.get_node()->input(1).replace_source_output(reshape_const_for(shape));
         }
+    }
+    if (keep_layout) {
+        // The embeddings of a VLM still need their width for a static variant.
+        if (ov::npuw::util::has_input(model, "inputs_embeds")) {
+            const auto gather = model->input("sampled_tokens_indices").get_target_inputs().begin()->get_node();
+            const auto param =
+                ov::as_type_ptr<ov::op::v0::Parameter>(model->input("inputs_embeds").get_node_shared_ptr());
+            param->set_partial_shape(ov::PartialShape{-1, gather->get_input_partial_shape(0)[2]});
+        }
+        model->validate_nodes_and_infer_types();
+        return true;
     }
     // The Gather of the sampled rows: [tokens, 1, hidden].
     ov::Dimension hidden;

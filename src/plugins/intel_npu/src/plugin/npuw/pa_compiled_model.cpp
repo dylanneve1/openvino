@@ -193,11 +193,13 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
     }
     derived->remove_parameter(ov::as_type_ptr<ov::op::v0::Parameter>(sampled));
     // The tokens are the second dimension of every input that carries them.
+    // EXPERIMENT: the first one when the layout is kept.
+    const std::size_t token_axis = std::getenv("PA_EXP_KEEP_LAYOUT") != nullptr ? 0 : 1;
     std::map<std::string, ov::PartialShape> shapes;
     for (const char* name : kTokenInputs) {
         if (ov::npuw::util::has_input(derived, name)) {
             auto shape = derived->input(name).get_partial_shape();
-            shape[1] = static_cast<int64_t>(chunk_size);
+            shape[token_axis] = static_cast<int64_t>(chunk_size);
             shapes.emplace(name, shape);
         }
     }
