@@ -79,7 +79,7 @@ private:
 
     // With the PA ops on NPU there is no m_compiled_model. The ports are then
     // the ones of a model of the ports only, which is also the runtime model.
-    std::shared_ptr<ov::Model> m_ports;
+    std::shared_ptr<const ov::Model> m_ports;
     std::vector<ov::Output<const ov::Node>> m_inputs;
     std::vector<ov::Output<const ov::Node>> m_outputs;
 };

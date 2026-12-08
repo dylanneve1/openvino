@@ -578,8 +578,9 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
         m_lm_head = std::move(compiled.lm_head);
 
         // The runtime model has the ports and the block size, as the NPU plugin publishes it.
-        m_ports = ports_model(*npu_model);
-        m_ports->set_rt_info(m_block_size, ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE);
+        const auto ports = ports_model(*npu_model);
+        ports->set_rt_info(m_block_size, ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE);
+        m_ports = ports;
         const auto& inputs = m_ports->inputs();
         m_inputs.assign(inputs.begin(), inputs.begin() + npu_model->inputs().size());
         m_outputs = m_ports->outputs();
