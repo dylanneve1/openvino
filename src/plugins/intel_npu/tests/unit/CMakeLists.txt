@@ -203,6 +203,7 @@ endif()
 
 target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/executor_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npu/convert_paged_attention_inputs_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/should_use_host_compile_interpreter_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/handle_plugin_batching_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/compiler_option_support_helper_test.cpp
