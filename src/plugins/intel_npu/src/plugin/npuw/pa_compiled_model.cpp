@@ -22,15 +22,21 @@
 #include "logging.hpp"
 #include "npuw_transformations/gpu_dynamic_pa_tokens.hpp"
 #include "npuw_transformations/pa_variant_layout.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/op_types.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "transformations.hpp"
 #include "transformations/convert_precision.hpp"
 #include "util.hpp"
 #include "v1/subgraph_pipeline.hpp"
@@ -42,13 +48,17 @@ bool is_gpu(const std::string& device) {
     return ov::npuw::util::starts_with(device, "GPU");
 }
 
+bool is_npu(const std::string& device) {
+    return device == "NPU";
+}
+
 // The device the PA ops run on. An env var, not an option, so it stays out of
 // user configs.
 std::string pa_device() {
     const char* device_env = std::getenv("OPENVINO_NPUW_PA_DEVICE");
     const std::string device = (device_env != nullptr && device_env[0] != '\0') ? device_env : "CPU";
-    OPENVINO_ASSERT(device == "CPU" || is_gpu(device),
-                    "The PagedAttention device is CPU or a GPU, got OPENVINO_NPUW_PA_DEVICE=",
+    OPENVINO_ASSERT(device == "CPU" || is_gpu(device) || is_npu(device),
+                    "The PagedAttention device is CPU, a GPU or NPU, got OPENVINO_NPUW_PA_DEVICE=",
                     device);
     return device;
 }
@@ -143,8 +153,8 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
            lshape[2].is_static();
 }
 
-// The block size of the PA device: dim 2 of a value cache, where neither the
-// CPU nor a GPU puts quantization parameters. 0 when it is not static.
+// The block size of a CPU or GPU PA device: dim 2 of a value cache, where
+// neither puts quantization parameters. 0 when it is not static.
 std::size_t pa_block_size(const ov::SoPtr<ov::ICompiledModel>& model) {
     for (const auto& input : model->inputs()) {
         if (ov::npuw::util::starts_with(input.get_any_name(), "value_cache.")) {
@@ -220,6 +230,160 @@ ov::npuw::v1::subgraphs::PatternRegistration compile_pa_blocks_with_dynamic_toke
     return pa_blocks;
 }
 
+// The ports of a model as a model of their own, without its weights: its
+// inputs, and a Result for each output on a Parameter of its own after them.
+std::shared_ptr<ov::Model> ports_model(const ov::Model& model) {
+    const auto parameter = [](const ov::Output<const ov::Node>& port) {
+        auto param = std::make_shared<ov::op::v0::Parameter>(port.get_element_type(), port.get_partial_shape());
+        param->output(0).get_tensor().set_names(port.get_names());
+        param->set_friendly_name(port.get_node()->get_friendly_name());
+        return param;
+    };
+    ov::ParameterVector params;
+    for (const auto& port : model.inputs()) {
+        params.push_back(parameter(port));
+    }
+    ov::ResultVector results;
+    for (const auto& port : model.outputs()) {
+        auto source = parameter(port);
+        auto result = std::make_shared<ov::op::v0::Result>(source);
+        result->set_friendly_name(port.get_node()->get_friendly_name());
+        results.push_back(std::move(result));
+        params.push_back(std::move(source));
+    }
+    return std::make_shared<ov::Model>(results, params, model.get_friendly_name());
+}
+
+// A copy of what computes `source` from Constants alone, or none.
+std::shared_ptr<ov::Node> copy_constant_only(const ov::Output<ov::Node>& source) {
+    const auto& node = source.get_node_shared_ptr();
+    if (ov::op::util::is_parameter(node) || ov::is_type<ov::op::PagedAttentionExtension>(node) ||
+        (node->get_input_size() == 0 && !ov::op::util::is_constant(node))) {
+        return nullptr;
+    }
+    ov::OutputVector args;
+    for (const auto& input : node->input_values()) {
+        const auto copy = copy_constant_only(input);
+        if (!copy) {
+            return nullptr;
+        }
+        args.push_back(copy->output(input.get_index()));
+    }
+    return node->clone_with_new_inputs(args);
+}
+
+// NPU workaround. The NPU PA kernel takes the settings of a PA op (scale,
+// sliding window, ALiBi slopes) as Constants. get_constant_from_source does not
+// fold a decompression Convert, such as the Convert(f16 Constant) scale of an
+// f16 IR; a copy of the chain without its rt_info folds.
+void fold_pa_settings(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        for (std::size_t i = ov::npuw::util::PAInput::Scale; i < node->get_input_size(); ++i) {
+            auto value = ov::util::get_constant_from_source(node->input_value(i));
+            if (!value) {
+                const auto copy = copy_constant_only(node->input_value(i));
+                value =
+                    copy ? ov::util::get_constant_from_source(copy->output(node->input_value(i).get_index())) : nullptr;
+            }
+            if (value) {
+                node->input(i).replace_source_output(value);
+            }
+        }
+    }
+    model->validate_nodes_and_infer_types();
+}
+
+// NPU workaround. F16IC links the blocks in f16 and gives a PA block its
+// queries, keys and values as Convert(f16 Parameter). The NPU PA kernel takes
+// them in f16, so the PA ops read the Parameters, and their readers get the
+// type they had.
+void read_f16_inputs(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        const auto out_type = node->get_output_element_type(0);
+        for (const auto i :
+             {ov::npuw::util::PAInput::Query, ov::npuw::util::PAInput::Key, ov::npuw::util::PAInput::Value}) {
+            const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(node->get_input_node_shared_ptr(i));
+            if (convert && ov::op::util::is_parameter(convert->get_input_node_ptr(0)) &&
+                convert->get_input_element_type(0) == ov::element::f16) {
+                node->input(i).replace_source_output(convert->input_value(0));
+            }
+        }
+        const auto readers = node->output(0).get_target_inputs();
+        node->validate_and_infer_types();
+        const auto type = node->get_output_element_type(0);
+        if (type == out_type) {
+            continue;
+        }
+        // The Convert F16IC puts on the result goes, a Convert back comes for the other readers.
+        std::shared_ptr<ov::Node> back;
+        for (auto reader : readers) {
+            const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(reader.get_node()->shared_from_this());
+            if (convert && convert->get_output_element_type(0) == type) {
+                convert->output(0).replace(node->output(0));
+                continue;
+            }
+            if (!back) {
+                back = std::make_shared<ov::op::v0::Convert>(node->output(0), out_type);
+            }
+            reader.replace_source_output(back);
+        }
+    }
+    model->validate_nodes_and_infer_types();
+}
+
+// NPUW copies a model input into an NPU subrequest's own tensor. A PA op
+// writes the caches, so a PA block on NPU takes the caller's.
+class PABlockOnNPU final : public ov::npuw::v1::subgraphs::ISubgraphBehavior {
+public:
+    bool bind_function_input(ov::npuw::v1::subgraphs::InferContext& ctx,
+                             std::size_t input_idx,
+                             const ov::SoPtr<ov::ITensor>& tensor) override {
+        const auto& port = ctx.target_request->get_compiled_model()->inputs().at(input_idx);
+        if (!ov::npuw::util::is_pa_kv_cache_name(port.get_any_name())) {
+            return false;
+        }
+        ctx.target_request->set_tensor(port, tensor);
+        return true;
+    }
+    void run(ov::npuw::v1::subgraphs::InferContext& ctx) override {
+        ctx.legacy_infer();
+    }
+};
+
+// The NPU takes a PA op only through HostCompile_Interpreter of the plugin's
+// own compiler, which the NPU options of the variants (a driver compiler, the
+// DefaultHW compilation mode parameters) rule out. So the PA blocks compile
+// with options of their own, at the token count of their variant.
+ov::npuw::v1::subgraphs::PatternRegistration compile_pa_blocks_on_npu(const std::shared_ptr<ov::ICore>& core) {
+    ov::npuw::v1::subgraphs::PatternRegistration pa_blocks;
+    pa_blocks.tag = "pa";
+    pa_blocks.compile_stage = [core](ov::npuw::v1::subgraphs::CompiledPipeline& pipeline,
+                                     ov::npuw::v1::subgraphs::Context& context) {
+        ov::npuw::v1::subgraphs::RuntimeBehaviorSpec behavior;
+        behavior.registration = pipeline.registration;
+        behavior.context = context;
+        behavior.factory = [](const ov::npuw::v1::subgraphs::Context&) {
+            return std::make_unique<PABlockOnNPU>();
+        };
+        pipeline.runtime_behavior = std::move(behavior);
+        pipeline.compile_executor = [core](ov::npuw::v1::subgraphs::CompileContext& block) {
+            const auto model = block.model->clone();
+            fold_pa_settings(model);
+            read_f16_inputs(model);
+            const ov::AnyMap config = {{ov::intel_npu::compiler_type.name(), ov::intel_npu::CompilerType::PLUGIN},
+                                       {ov::intel_npu::use_npuw.name(), false}};
+            block.compiled_model = core->compile_model(model, "NPU", config);
+        };
+    };
+    return pa_blocks;
+}
+
 struct SemiStaticModels {
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> variants;
     ov::SoPtr<ov::ICompiledModel> lm_head;
@@ -227,16 +391,18 @@ struct SemiStaticModels {
 
 // The variants are NPUW models, partitioned by make_variant_config(). The LM
 // head is one more, compiled for one row like the NPUW LLM shared head, with
-// its weights in the same bank.
+// its weights in the same bank. On NPU there is no dynamic model.
 SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model>& base_model,
                                                  const std::shared_ptr<const ov::IPlugin>& plugin,
                                                  const ov::AnyMap& properties,
                                                  const ov::SoPtr<ov::ICompiledModel>& dynamic_model,
                                                  const std::string& pa_device) {
     ov::npuw::v1::subgraphs::PatternRegistry pa_blocks;
-    ov::npuw::v1::subgraphs::ScopedPatternRegistration gpu_workaround;
+    ov::npuw::v1::subgraphs::ScopedPatternRegistration pa_compile_stage;
     if (is_gpu(pa_device)) {
-        gpu_workaround = pa_blocks.add(compile_pa_blocks_with_dynamic_tokens());
+        pa_compile_stage = pa_blocks.add(compile_pa_blocks_with_dynamic_tokens());
+    } else if (is_npu(pa_device)) {
+        pa_compile_stage = pa_blocks.add(compile_pa_blocks_on_npu(plugin->get_core()));
     }
 
     const auto parts =
@@ -259,12 +425,13 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     // rt_info runtime options the CPU may take its cache settings from and
     // without the 4-bit weights the GPU picks a u4 cache for. Both read the
     // same cache pools, so the variants take the dynamic model's effective
-    // settings.
-    const auto cache_keys = is_gpu(pa_device) ? std::vector<std::string>{ov::hint::kv_cache_precision.name()}
-                                              : std::vector<std::string>{ov::key_cache_precision.name(),
-                                                                         ov::value_cache_precision.name(),
-                                                                         ov::key_cache_group_size.name(),
-                                                                         ov::value_cache_group_size.name()};
+    // settings. On NPU the caches have their types in the model.
+    const auto cache_keys = is_npu(pa_device)   ? std::vector<std::string>{}
+                            : is_gpu(pa_device) ? std::vector<std::string>{ov::hint::kv_cache_precision.name()}
+                                                : std::vector<std::string>{ov::key_cache_precision.name(),
+                                                                           ov::value_cache_precision.name(),
+                                                                           ov::key_cache_group_size.name(),
+                                                                           ov::value_cache_group_size.name()};
     for (const auto& key : cache_keys) {
         config[key] = dynamic_model->get_property(key);
     }
@@ -338,7 +505,8 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
                                                           const std::string& weights_bank,
                                                           const std::optional<util::NPUDesc>& npudesc) {
     // The variants start from the NPU defaults of the NPUW LLM path. On top of
-    // them every PA op is a block of its own, kept off NPU, and the static
+    // them every PA op is a block of its own, kept off NPU unless the PA device
+    // is the NPU, and the static
     // subgraphs around them fold onto NPU and share one weights bank across
     // the variants, which are clones of one model. A variant returns the
     // hidden states of all its tokens, so there is no last token to slice out.
@@ -346,7 +514,7 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
     // compilation mode parameters.
     auto config = util::get_default_common_config(npudesc);
     config.erase(std::string(::intel_npu::NPUW_SLICE_OUT::key()));
-    config[std::string(::intel_npu::NPUW_DEVICES::key())] = "NPU," + pa_device;
+    config[std::string(::intel_npu::NPUW_DEVICES::key())] = is_npu(pa_device) ? pa_device : "NPU," + pa_device;
     if (is_gpu(pa_device)) {
         // GPU workaround. At f16 the GPU drops the convert F16IC puts on an
         // f16 input and adds a residual in place into the input buffer, which
@@ -360,7 +528,9 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
     }
     config[std::string(::intel_npu::NPUW_ONLINE_PIPELINE::key())] = std::string("REP");
     config[std::string(::intel_npu::NPUW_ONLINE_ISOLATE::key())] = std::string("Op:PagedAttentionExtension/pa");
-    config[std::string(::intel_npu::NPUW_ONLINE_AVOID::key())] = std::string("Op:PagedAttentionExtension/NPU");
+    if (!is_npu(pa_device)) {
+        config[std::string(::intel_npu::NPUW_ONLINE_AVOID::key())] = std::string("Op:PagedAttentionExtension/NPU");
+    }
     config[std::string(::intel_npu::NPUW_ONLINE_KEEP_BLOCKS_TAGGED::key())] = std::string("pa");
     const auto compilation_mode_params = std::string(::intel_npu::COMPILATION_MODE_PARAMS::key());
     for (const auto& [key, value] : properties) {
@@ -382,7 +552,7 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
                                            const std::shared_ptr<const ov::IPlugin>& plugin,
                                            const ov::AnyMap& properties)
     : ov::npuw::ICompiledModel(nullptr, plugin, pa_device_context(plugin)) {
-    // The ports are the inner model's, see inputs().
+    // The ports are the inner model's, see inputs(), or on NPU m_ports'.
     const auto device = pa_device();
 
     bool has_past_lens = false, has_cache = false;
@@ -394,6 +564,28 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
     OPENVINO_ASSERT(has_past_lens && has_cache,
                     "PACompiledModel expects the continuous-batching PA model "
                     "(past_lens + key_cache/value_cache inputs)");
+
+    // The NPU takes a PA op only at a fixed token count, so there is no 1:1
+    // model: the variants serve every dispatch. The caches take the layout of
+    // the NPU PA kernel, and the ports are the ones of the model with them.
+    if (is_npu(device)) {
+        OPENVINO_ASSERT(is_chunkable_pa_model(model),
+                        "PA on NPU runs in the semi-static variants only, and the model is outside their contract");
+        const auto npu_model = ::intel_npu::convert_paged_attention_inputs(model)->clone();
+        m_block_size = ::intel_npu::PAGED_ATTENTION_BLOCK_SIZE;
+        auto compiled = compile_pa_semi_static_variants(npu_model, plugin, properties, {}, device);
+        m_semi_static_models = std::move(compiled.variants);
+        m_lm_head = std::move(compiled.lm_head);
+
+        // The runtime model has the ports and the block size, as the NPU plugin publishes it.
+        m_ports = ports_model(*npu_model);
+        m_ports->set_rt_info(m_block_size, ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE);
+        const auto& inputs = m_ports->inputs();
+        m_inputs.assign(inputs.begin(), inputs.begin() + npu_model->inputs().size());
+        m_outputs = m_ports->outputs();
+        LOG_INFO("PA: " << m_semi_static_models.size() << " semi-static variant(s), PA ops on NPU");
+        return;
+    }
 
     // NPU* keys configure this plugin and DEVICE_ID names an NPU device; the
     // executing device would reject both. Everything else is forwarded.
@@ -428,11 +620,11 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
 }
 
 const std::vector<ov::Output<const ov::Node>>& ov::npuw::PACompiledModel::inputs() const {
-    return m_compiled_model->inputs();
+    return m_compiled_model ? m_compiled_model->inputs() : m_inputs;
 }
 
 const std::vector<ov::Output<const ov::Node>>& ov::npuw::PACompiledModel::outputs() const {
-    return m_compiled_model->outputs();
+    return m_compiled_model ? m_compiled_model->outputs() : m_outputs;
 }
 
 void ov::npuw::PACompiledModel::export_model(std::ostream&) const {
@@ -440,7 +632,7 @@ void ov::npuw::PACompiledModel::export_model(std::ostream&) const {
 }
 
 std::shared_ptr<const ov::Model> ov::npuw::PACompiledModel::get_runtime_model() const {
-    return m_compiled_model->get_runtime_model();
+    return m_compiled_model ? m_compiled_model->get_runtime_model() : m_ports;
 }
 
 void ov::npuw::PACompiledModel::set_property(const ov::AnyMap& properties) {
@@ -450,6 +642,7 @@ void ov::npuw::PACompiledModel::set_property(const ov::AnyMap& properties) {
             OPENVINO_THROW("PACompiledModel: '", key, "' cannot be changed after the model is compiled");
         }
     }
+    OPENVINO_ASSERT(m_compiled_model, "PACompiledModel: no property can be changed with the PA ops on NPU");
     m_compiled_model->set_property(properties);
 }
 
@@ -458,6 +651,20 @@ ov::Any ov::npuw::PACompiledModel::get_property(const std::string& name) const {
     // execution_devices, which the CB pipeline reads to pick its block size.
     if (name == std::string(::intel_npu::NPUW_PA::key())) {
         return true;
+    }
+    if (!m_compiled_model) {
+        // With the PA ops on NPU the CB pipeline reads the execution device;
+        // the cache types and the block size come with the ports.
+        if (name == ov::execution_devices.name()) {
+            return std::vector<std::string>{"NPU"};
+        }
+        OPENVINO_ASSERT(name == ov::supported_properties.name(),
+                        "PACompiledModel: '",
+                        name,
+                        "' is not a property of the PA ops on NPU");
+        return std::vector<ov::PropertyName>{{ov::supported_properties.name(), ov::PropertyMutability::RO},
+                                             {ov::execution_devices.name(), ov::PropertyMutability::RO},
+                                             {std::string(::intel_npu::NPUW_PA::key()), ov::PropertyMutability::RO}};
     }
     if (name == ov::supported_properties.name()) {
         auto props = m_compiled_model->get_property(name).as<std::vector<ov::PropertyName>>();
@@ -469,8 +676,11 @@ ov::Any ov::npuw::PACompiledModel::get_property(const std::string& name) const {
 
 std::shared_ptr<ov::ISyncInferRequest> ov::npuw::PACompiledModel::create_sync_infer_request() const {
     auto self = std::static_pointer_cast<const ov::ICompiledModel>(shared_from_this());
-    auto inner_request = m_compiled_model->create_infer_request();
-    OPENVINO_ASSERT(inner_request != nullptr, "PACompiledModel requires a valid inner infer request");
+    ov::SoPtr<ov::IAsyncInferRequest> inner_request;
+    if (m_compiled_model) {
+        inner_request = m_compiled_model->create_infer_request();
+        OPENVINO_ASSERT(inner_request != nullptr, "PACompiledModel requires a valid inner infer request");
+    }
     return std::make_shared<PAInferRequest>(self,
                                             std::move(inner_request),
                                             m_semi_static_models,
@@ -488,6 +698,17 @@ ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompil
       m_block_size(block_size) {
     for (const auto& input : get_inputs()) {
         m_inputs_by_name.emplace(input.get_any_name(), input);
+    }
+    // Without the dynamic model the request holds the tensors, allocated empty
+    // as a device request does, so the pipeline can resize them in place.
+    if (!m_inner_request) {
+        for (const auto& ports : {get_inputs(), get_outputs()}) {
+            for (const auto& port : ports) {
+                ov::ISyncInferRequest::set_tensor(
+                    port,
+                    ov::get_tensor_impl(ov::Tensor(port.get_element_type(), port.get_partial_shape().get_min_shape())));
+            }
+        }
     }
 
     for (const auto& [chunk_size, compiled] : variants) {
@@ -511,7 +732,7 @@ ov::npuw::pa::Dispatch ov::npuw::PAInferRequest::parse_dispatch() const {
     const auto get = [&](const char* name) {
         auto it = m_inputs_by_name.find(name);
         OPENVINO_ASSERT(it != m_inputs_by_name.end(), "PA model has no '", name, "' input");
-        return m_inner_request->get_tensor(it->second);
+        return get_tensor(it->second);
     };
 
     pa::Dispatch d;
@@ -553,7 +774,7 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
         chunk.request->set_tensor(it->second, tensor);
     };
     const auto inner = [&](const char* name) {
-        return m_inner_request->get_tensor(m_inputs_by_name.at(name));
+        return get_tensor(m_inputs_by_name.at(name));
     };
 
     // The caller's tensors outlive this infer, so the chunk can view them.
@@ -608,7 +829,7 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
     set("max_context_len", inner("max_context_len"));
     for (const auto& [name, port] : chunk.inputs) {
         if (ov::npuw::util::is_pa_kv_cache_name(name)) {
-            chunk.request->set_tensor(port, m_inner_request->get_tensor(m_inputs_by_name.at(name)));
+            chunk.request->set_tensor(port, get_tensor(m_inputs_by_name.at(name)));
         }
     }
 
@@ -679,7 +900,7 @@ void ov::npuw::PAInferRequest::log_dispatch_io(bool outputs) const {
         if (ov::npuw::util::is_pa_kv_cache_name(name)) {
             continue;  // The cache pools, on a GPU device tensors
         }
-        const auto tensor = outputs && m_serve_chunked_logits ? m_chunked_logits : m_inner_request->get_tensor(port);
+        const auto tensor = get_tensor(port);
         LOG_VERB(name << ": " << ov::npuw::util::TensorBrief{tensor});
     }
 }
@@ -706,7 +927,7 @@ ov::SoPtr<ov::ITensor> ov::npuw::PAInferRequest::get_tensor(const ov::Output<con
     if (m_serve_chunked_logits && port.get_node() == m_logits_node) {
         return m_chunked_logits;
     }
-    return m_inner_request->get_tensor(port);
+    return m_inner_request ? m_inner_request->get_tensor(port) : ov::ISyncInferRequest::get_tensor(port);
 }
 
 void ov::npuw::PAInferRequest::set_tensor(const ov::Output<const ov::Node>& port,
@@ -714,7 +935,11 @@ void ov::npuw::PAInferRequest::set_tensor(const ov::Output<const ov::Node>& port
     if (m_logits_node != nullptr && port.get_node() == m_logits_node) {
         m_bound_logits = tensor;
     }
-    m_inner_request->set_tensor(port, tensor);
+    if (m_inner_request) {
+        m_inner_request->set_tensor(port, tensor);
+    } else {
+        ov::ISyncInferRequest::set_tensor(port, tensor);
+    }
 }
 
 void ov::npuw::PAInferRequest::check_tensors() const {
@@ -722,9 +947,9 @@ void ov::npuw::PAInferRequest::check_tensors() const {
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> ov::npuw::PAInferRequest::query_state() const {
-    return m_inner_request->query_state();
+    return m_inner_request ? m_inner_request->query_state() : std::vector<ov::SoPtr<ov::IVariableState>>{};
 }
 
 std::vector<ov::ProfilingInfo> ov::npuw::PAInferRequest::get_profiling_info() const {
-    return m_inner_request->get_profiling_info();
+    return m_inner_request ? m_inner_request->get_profiling_info() : std::vector<ov::ProfilingInfo>{};
 }
