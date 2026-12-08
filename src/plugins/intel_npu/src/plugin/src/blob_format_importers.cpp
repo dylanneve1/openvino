@@ -240,6 +240,14 @@ private:
     }
 
     /**
+     * @note N/A
+     * @return Always empty
+     */
+    std::vector<uint32_t> extract_in_place_inputs() const override {
+        return {};
+    }
+
+    /**
      * @brief The compiler main schedule, that is also the whole blob received to be imported.
      */
     ov::Tensor m_main_schedule;
@@ -357,6 +365,10 @@ private:
 
     std::optional<BlobType> extract_blob_type() const override {
         return m_metadata->get_blob_type();
+    }
+
+    std::vector<uint32_t> extract_in_place_inputs() const override {
+        return m_metadata->get_in_place_inputs().value_or(std::vector<uint32_t>{});
     }
 
     /**

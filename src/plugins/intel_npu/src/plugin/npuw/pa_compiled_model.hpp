@@ -25,7 +25,9 @@ namespace ov::npuw {
 // repeated blocks fold onto NPU and every PA op stays on the PA device. The
 // ports are the dynamic model's, so the pipeline reads the device-resolved KV
 // cache geometry off them. With variants, they and the LM head serve every
-// dispatch, and the dynamic model does not run.
+// dispatch, and the dynamic model does not run. With
+// OPENVINO_NPUW_PA_DEVICE=NPU the PA ops run on NPU as well, there is no 1:1
+// model, and the ports are the model's with the caches in the NPU layout.
 class PACompiledModel final : public ov::npuw::ICompiledModel {
 public:
     PACompiledModel(const std::shared_ptr<ov::Model>& model,
@@ -74,6 +76,12 @@ private:
 
     // The PA device's, 0 when it is not known.
     std::size_t m_block_size = 0u;
+
+    // With the PA ops on NPU there is no m_compiled_model. The ports are then
+    // the ones of a model of the ports only, which is also the runtime model.
+    std::shared_ptr<const ov::Model> m_ports;
+    std::vector<ov::Output<const ov::Node>> m_inputs;
+    std::vector<ov::Output<const ov::Node>> m_outputs;
 };
 
 // Validates each dispatch, then splits every subsequence, and every decode

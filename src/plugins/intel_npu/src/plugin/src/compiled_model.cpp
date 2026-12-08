@@ -18,6 +18,8 @@
 #include "intel_npu/utils/utils.hpp"
 #include "metadata.hpp"
 #include "openvino/pass/constant_folding.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "transformations.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace intel_npu {
@@ -28,12 +30,14 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                              const std::shared_ptr<IGraph>& graph,
                              const Config& config,
                              const ov::AnyMap& properties,
-                             const std::optional<int64_t>& batchSize)
+                             const std::optional<int64_t>& batchSize,
+                             std::vector<uint32_t> inPlaceInputs)
     : ICompiledModel(model, plugin, nullptr, nullptr),
       _logger("CompiledModel", config.get<LOG_LEVEL>()),
       _device(device),
       _graph(graph),
       _batchSize(batchSize),
+      _inPlaceInputs(std::move(inPlaceInputs)),
       _propertiesManager(
           std::make_unique<CompiledModelPropertyManager>(config, properties, _device, _graph, _batchSize, _logger)) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::CompiledModel");
@@ -154,14 +158,15 @@ void CompiledModel::export_model(std::ostream& stream) const {
                                        compilerVersion,
                                        blobSizeAfterEncryption,
                                        _graph->get_compatibility_descriptor(),
-                                       _graph->get_blob_type())
+                                       _graph->get_blob_type(),
+                                       _inPlaceInputs)
         .write(stream);
 }
 
 std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
     ov::ParameterVector parameters;
     ov::ResultVector results;
-    std::shared_ptr<const ov::Model> dummyModel;
+    std::shared_ptr<ov::Model> dummyModel;
 
     try {
         for (const ov::Output<const ov::Node>& nodeOutput : inputs()) {
@@ -206,6 +211,12 @@ std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
         OPENVINO_THROW("Failed to construct a dummy ov::Model object as runtime model. ", e.what());
     }
 
+    // The in-place inputs are the PagedAttention caches. The blob metadata keeps them, so an imported model publishes
+    // the block size as well.
+    if (dummyModel != nullptr && !_inPlaceInputs.empty()) {
+        dummyModel->set_rt_info(PAGED_ATTENTION_BLOCK_SIZE, ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE);
+    }
+
     _logger.warning("Returning a dummy ov::Model object that contains only the given parameter and result nodes");
 
     return dummyModel;
@@ -217,6 +228,10 @@ void CompiledModel::set_property(const ov::AnyMap& properties) {
 
 ov::Any CompiledModel::get_property(const std::string& name) const {
     return _propertiesManager->getProperty(name);
+}
+
+const std::vector<uint32_t>& CompiledModel::get_in_place_inputs() const {
+    return _inPlaceInputs;
 }
 
 const std::shared_ptr<IGraph>& CompiledModel::get_graph() const {
