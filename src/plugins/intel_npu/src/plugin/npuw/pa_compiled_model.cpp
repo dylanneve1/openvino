@@ -405,8 +405,14 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
         pa_compile_stage = pa_blocks.add(compile_pa_blocks_on_npu(plugin->get_core()));
     }
 
-    const auto parts =
-        ov::npuw::PACompiledModel::split_lm_head(ov::npuw::PACompiledModel::prepare_variant_model(base_model));
+    const auto prepared = ov::npuw::PACompiledModel::prepare_variant_model(base_model);
+    if (is_npu(pa_device)) {
+        // NPU workaround. The settings a model computes, such as the sliding
+        // window of Phi-4, would reach the PA blocks as inputs from another
+        // block, and the NPU PA kernel takes Constants only.
+        fold_pa_settings(prepared);
+    }
+    const auto parts = ov::npuw::PACompiledModel::split_lm_head(prepared);
     std::map<std::size_t, std::shared_ptr<ov::Model>> derived;
     for (const auto chunk_size : kChunkSizes) {
         derived.emplace(chunk_size, derive_pa_semi_static_model(parts.body, chunk_size));
