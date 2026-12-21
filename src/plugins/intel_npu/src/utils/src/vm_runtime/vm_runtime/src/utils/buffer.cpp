@@ -190,6 +190,12 @@ intel_npu::vm::BufferHandle intel_npu::vm::BufferManager::createFromMemory(uint8
     return handle;
 }
 
+intel_npu::vm::BufferHandle intel_npu::vm::BufferManager::createEmpty(Permission permission) {
+    const auto handle = generateBufferHandle();
+    _buffers.emplace(handle, Buffer(nullptr, 0, permission, Ownership::Unowned));
+    return handle;
+}
+
 intel_npu::vm::BufferHandle intel_npu::vm::BufferManager::createFromBuffer(intel_npu::vm::BufferHandle handle,
                                                                            size_t offset, size_t size) {
     auto& buffer = this->getBuffer(handle);

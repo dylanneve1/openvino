@@ -12,9 +12,11 @@
 #include "npu_bytecode_utils/type_section.hpp"
 #include "vm_runtime/npu_vm_runtime.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <unordered_map>
 #include <variant>
@@ -45,11 +47,6 @@ std::optional<BufferHandle> intel_npu::vm::extractMemRef(
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     auto& memRef = *reinterpret_cast<npu_vm_runtime_mem_ref*>(handle);
-    if (memRef.basePtr == nullptr || memRef.data == nullptr) {
-        NPU_VM_LOG_ERROR("Invalid memref argument: basePtr ({}) and data ({}) must not be null", memRef.basePtr,
-                         memRef.data);
-        return std::nullopt;
-    }
     // The compiler imports a rank-0 network IO as a [1] buffer (NGraphImporter::importTensor), and the caller describes
     // the user tensor with rank 0. Both hold one element, so the argument is read as [1].
     const auto isRankZeroOfOneElementBuffer =
@@ -78,9 +75,22 @@ std::optional<BufferHandle> intel_npu::vm::extractMemRef(
                 formatVector(memRef.sizes), formatVector(memRef.strides), elemByteSize);
         return std::nullopt;
     }
+    // A caller may feed a dynamic input with zero elements (e.g. an empty tensor for an input the network never
+    // reads), and an empty tensor may have no data pointer.
+    const auto sizesEnd = std::next(memRef.sizes.begin(), static_cast<std::ptrdiff_t>(memRef.dimsCount));
+    const auto isEmpty = std::any_of(memRef.sizes.begin(), sizesEnd, [](int64_t size) {
+        return size == 0;
+    });
+    if (!isEmpty && (memRef.basePtr == nullptr || memRef.data == nullptr)) {
+        NPU_VM_LOG_ERROR("Invalid memref argument: basePtr ({}) and data ({}) must not be null", memRef.basePtr,
+                         memRef.data);
+        return std::nullopt;
+    }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
     auto* address = static_cast<uint8_t*>(const_cast<void*>(memRef.data));
-    auto bufferHandle = bufferManager.createFromMemory(address, static_cast<size_t>(bufferByteSize), permission);
+    const auto bufferHandle =
+            isEmpty ? bufferManager.createEmpty(permission)
+                    : bufferManager.createFromMemory(address, static_cast<size_t>(bufferByteSize), permission);
 
     BufferMetadata metadata{static_cast<int64_t>(bufferType.dataTypeIndex),
                             isRankZeroOfOneElementBuffer ? std::vector<int64_t>{1} : memRef.sizes,

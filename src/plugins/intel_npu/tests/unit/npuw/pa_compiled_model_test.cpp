@@ -32,6 +32,8 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
 #include "util.hpp"
 
 namespace {
@@ -74,6 +76,15 @@ TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32LinksUnfolded) {
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_F16IC"), "NO");
     EXPECT_EQ(str(config, "NPUW_ONLINE_NO_FOLD"), "pa");
+}
+
+TEST(PAVariantConfig, KeepsThePAOpsOnNPU) {
+    const auto config = PACompiledModel::make_variant_config({}, "NPU", "bank0", std::nullopt);
+
+    EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU");
+    EXPECT_EQ(str(config, "NPUW_ONLINE_ISOLATE"), "Op:PagedAttentionExtension/pa");
+    EXPECT_EQ(config.count("NPUW_ONLINE_AVOID"), 0u);
+    EXPECT_EQ(str(config, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), "pa");
 }
 
 TEST(PAVariantConfig, TreatsAnIndexedGPUAsAGPU) {
@@ -635,13 +646,37 @@ private:
     std::optional<std::string> m_old;
 };
 
-TEST(PACompiledModelEndToEnd, RejectsAPADeviceOtherThanCPUOrGPU) {
-    const ScopedEnv env("OPENVINO_NPUW_PA_DEVICE", "NPU");
+TEST(PACompiledModelEndToEnd, RejectsAPADeviceOtherThanCPUGPUOrNPU) {
+    const ScopedEnv env("OPENVINO_NPUW_PA_DEVICE", "TEMPLATE");
     const ov::AnyMap npuw = {{"NPU_USE_NPUW", "YES"}, {"NPUW_PA", "YES"}, {"NPUW_DEVICES", "CPU"}};
     ov::Core core;
     OV_EXPECT_THROW(core.compile_model(make_pipeline_pa_model(), "NPU", npuw),
                     ov::Exception,
-                    testing::HasSubstr("CPU or a GPU"));
+                    testing::HasSubstr("CPU, a GPU or NPU"));
+}
+
+// Compiled offline, without a device: the variants and their PA blocks on NPU,
+// no 1:1 model. The caller's caches take the NPU layout, and the block size is
+// the plugin's. Needs an NPU compiler with the PA kernel.
+TEST(PACompiledModelEndToEnd, RunsThePAOpsOnNPU) {
+    const ScopedEnv env("OPENVINO_NPUW_PA_DEVICE", "NPU");
+    ov::Core core;
+    core.set_property("NPU", {{ov::intel_npu::platform.name(), ov::intel_npu::Platform::NPU5010}});
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(
+        compiled = core.compile_model(make_pipeline_pa_model(), "NPU", {{"NPU_USE_NPUW", "YES"}, {"NPUW_PA", "YES"}}));
+
+    EXPECT_EQ(compiled.get_property(ov::execution_devices), std::vector<std::string>{"NPU"});
+    const auto runtime_model = compiled.get_runtime_model();
+    ASSERT_TRUE(runtime_model->has_rt_info(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE));
+    EXPECT_EQ(runtime_model->get_rt_info<std::size_t>(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE), 64u);
+    const auto key_cache = compiled.input("key_cache.0");
+    const auto value_cache = compiled.input("value_cache.0");
+    EXPECT_EQ(key_cache.get_element_type(), ov::element::f16);
+    EXPECT_EQ(value_cache.get_element_type(), ov::element::f16);
+    EXPECT_EQ(key_cache.get_partial_shape()[2], 64);
+    EXPECT_EQ(value_cache.get_partial_shape()[3], 64);
+    EXPECT_NO_THROW(compiled.output("logits"));
 }
 
 }  // namespace

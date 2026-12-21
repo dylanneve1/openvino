@@ -20,7 +20,8 @@ struct MetadataTest : Metadata<CURRENT_METADATA_VERSION> {
                  const std::optional<uint32_t>& compilerVersion = std::nullopt,
                  const std::optional<uint64_t>& blobSizeAfterEncryption = std::nullopt,
                  const std::optional<std::string>& compatibilityDescriptor = std::nullopt,
-                 BlobType blobType = BlobType::ELF)
+                 BlobType blobType = BlobType::ELF,
+                 const std::vector<uint32_t>& inPlaceInputs = {})
         : Metadata<CURRENT_METADATA_VERSION>(blobSize,
                                              ovVersion,
                                              initSizes,
@@ -30,7 +31,8 @@ struct MetadataTest : Metadata<CURRENT_METADATA_VERSION> {
                                              compilerVersion,
                                              blobSizeAfterEncryption,
                                              compatibilityDescriptor,
-                                             blobType) {}
+                                             blobType,
+                                             inPlaceInputs) {}
 
     void set_version(uint32_t newVersion) {
         _version = newVersion;

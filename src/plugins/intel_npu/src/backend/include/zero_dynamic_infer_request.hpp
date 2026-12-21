@@ -42,6 +42,8 @@ protected:
     bool _isTensorChanged = false;
 
 private:
+    void sync_inputs_reshaped_in_place();
+
     // Predicted output shapes for the current inference. Filled by predict_output_shapes(), consumed by
     // check_tensor_and_predicted_shapes() and prepare_outputs().
     std::vector<ov::Shape> _predictedShapes;

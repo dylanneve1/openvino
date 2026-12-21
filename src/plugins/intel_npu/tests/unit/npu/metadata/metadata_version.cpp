@@ -91,6 +91,30 @@ TEST_F(MetadataUnitTests, writeAndReadBlobTypes) {
     }
 }
 
+TEST_F(MetadataUnitTests, writeAndReadInPlaceInputs) {
+    for (const std::vector<uint32_t>& inPlaceInputs : {std::vector<uint32_t>{}, std::vector<uint32_t>{3, 4, 17}}) {
+        std::stringstream stream;
+        MetadataTest(0,
+                     CURRENT_OPENVINO_VERSION,
+                     std::nullopt,
+                     std::nullopt,
+                     std::nullopt,
+                     std::nullopt,
+                     std::nullopt,
+                     std::nullopt,
+                     std::nullopt,
+                     BlobType::BYTECODE,
+                     inPlaceInputs)
+            .write(stream);
+
+        BlobSource source(stream);
+        auto storedMeta = read_metadata_from(source);
+        ASSERT_NE(storedMeta, nullptr);
+        ASSERT_EQ(storedMeta->get_blob_type(), std::make_optional(BlobType::BYTECODE));
+        ASSERT_EQ(storedMeta->get_in_place_inputs(), std::make_optional(inPlaceInputs));
+    }
+}
+
 TEST_F(MetadataUnitTests, writeAndReadCurrentMetadataFromBlobWithContent) {
     uint64_t blobSize = 64;
     std::stringstream stream;

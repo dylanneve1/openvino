@@ -145,6 +145,9 @@ public:
     // Throws std::invalid_argument if the external data pointer is null or if the size is zero
     BufferHandle createFromMemory(uint8_t* externalData, size_t size, Permission permission);
 
+    // Create a buffer that holds no memory, for an argument with zero elements. Returns a handle to the created buffer
+    BufferHandle createEmpty(Permission permission);
+
     // Create a buffer from another buffer that references a subset of the original buffer's memory. Returns a handle to
     // the new buffer. The new buffer does not own the memory, and its permission is the same as the original buffer
     // Throws std::invalid_argument if the original handle is invalid

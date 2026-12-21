@@ -69,6 +69,11 @@ public:
 
     Config get_config() const;
 
+    /**
+     * @brief The indices of the inputs the compiled model writes into, empty if the blob does not store them.
+     */
+    virtual std::vector<uint32_t> extract_in_place_inputs() const = 0;
+
     virtual ~IBlobFormatImporter() = default;
 
 protected:
